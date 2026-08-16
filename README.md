@@ -274,6 +274,7 @@ Console uses the catalog built into the current release. Conversation forwarding
 | `grok-4.20-0309-non-reasoning` | Conversation | Chat Completions, Responses, Messages |
 | `grok-4.20-0309-reasoning` | Conversation | Chat Completions, Responses, Messages; the model reasons but the upstream rejects configurable `reasoningEffort` |
 | `grok-4.20-multi-agent-0309` | Conversation | Chat Completions, Responses, Messages |
+| `grok-4.6` | Conversation | Chat Completions, Responses, Messages |
 | `grok-4.5` | Conversation | Chat Completions, Responses, Messages |
 | `grok-4.3` | Conversation | Chat Completions, Responses, Messages |
 | `grok-build-0.1` | Conversation | Chat Completions, Responses, Messages |
@@ -360,7 +361,7 @@ identity automatically:
 ```yaml
 qualityGuard:
   enabled: true
-  model: "grok-4.5"
+  model: "grok-4.6"
 ```
 
 ```bash
