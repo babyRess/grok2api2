@@ -199,7 +199,7 @@ bootstrapAdmin:
 qualityGuard:
   enabled: true
   clientKeyID: 999
-  model: "grok-4.5"
+  model: "grok-4.6"
   nodeIDs: [2, 9]
   minimumHealthyNodes: 1
   activeInterval: 45m
