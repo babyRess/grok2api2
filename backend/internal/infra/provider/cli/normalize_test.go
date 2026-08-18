@@ -286,6 +286,105 @@ func TestNormalizeBuildRequestDoesNotInventStreamToolCalls(t *testing.T) {
 	}
 }
 
+func TestNormalizeBuildRequestDefaultsParallelToolCallsWhenToolsPresent(t *testing.T) {
+	body := []byte(`{
+		"input":"hello",
+		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]
+	}`)
+	for _, model := range []string{"grok-4.5", "grok-4.6"} {
+		normalized, err := normalizeBuildRequest(body, model, conversation.OperationResponses)
+		if err != nil {
+			t.Fatalf("model %s: %v", model, err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(normalized, &payload); err != nil {
+			t.Fatalf("model %s: %v", model, err)
+		}
+		if parallel, ok := payload["parallel_tool_calls"].(bool); !ok || !parallel {
+			t.Fatalf("model %s: expected parallel_tool_calls=true, got %#v", model, payload["parallel_tool_calls"])
+		}
+	}
+}
+
+func TestNormalizeBuildRequestPreservesExplicitParallelToolCallsFalse(t *testing.T) {
+	body := []byte(`{
+		"input":"hello",
+		"parallel_tool_calls":false,
+		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]
+	}`)
+	normalized, err := normalizeBuildRequest(body, "grok-4.6", conversation.OperationResponses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(normalized, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if parallel, ok := payload["parallel_tool_calls"].(bool); !ok || parallel {
+		t.Fatalf("explicit false must be preserved: %#v", payload["parallel_tool_calls"])
+	}
+}
+
+func TestNormalizeBuildRequestDoesNotInjectParallelWithoutTools(t *testing.T) {
+	normalized, err := normalizeBuildRequest([]byte(`{"input":"hello"}`), "grok-4.5", conversation.OperationResponses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(normalized, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := payload["parallel_tool_calls"]; exists {
+		t.Fatalf("parallel_tool_calls must stay absent without tools: %#v", payload)
+	}
+}
+
+func TestNormalizeBuildRequestParallelAfterMultiAgentToolStrip(t *testing.T) {
+	// Function tools stripped; web_search remains → parallel defaults true.
+	withServerTool := []byte(`{
+		"input":"hello",
+		"tools":[
+			{"type":"function","name":"lookup","parameters":{"type":"object"}},
+			{"type":"web_search"}
+		]
+	}`)
+	normalized, err := normalizeBuildRequest(withServerTool, "grok-4.20-multi-agent-0309", conversation.OperationChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(normalized, &payload); err != nil {
+		t.Fatal(err)
+	}
+	tools := payload["tools"].([]any)
+	if len(tools) != 1 || stringField(tools[0].(map[string]any), "type") != "web_search" {
+		t.Fatalf("tools = %#v", tools)
+	}
+	if parallel, ok := payload["parallel_tool_calls"].(bool); !ok || !parallel {
+		t.Fatalf("remaining tools should default parallel true: %#v", payload["parallel_tool_calls"])
+	}
+
+	// All client tools stripped → no tools → do not inject parallel.
+	allStripped := []byte(`{
+		"input":"hello",
+		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]
+	}`)
+	normalized, err = normalizeBuildRequest(allStripped, "grok-4.20-multi-agent-0309", conversation.OperationChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload = nil
+	if err := json.Unmarshal(normalized, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := payload["tools"]; exists {
+		t.Fatalf("tools should be stripped: %#v", payload["tools"])
+	}
+	if _, exists := payload["parallel_tool_calls"]; exists {
+		t.Fatalf("parallel must not be forced true on empty tools: %#v", payload)
+	}
+}
+
 func TestNormalizeResponsesRequestPreservesExplicitPromptCacheKey(t *testing.T) {
 	normalized, _, err := normalizeResponsesRequest([]byte(`{"model":"public","input":"hello","prompt_cache_key":"official-key"}`), "grok-4.5")
 	if err != nil {
@@ -468,5 +567,103 @@ func TestParseImportedCredentialsRejectsUnsupportedMap(t *testing.T) {
 	_, err := parseImportedCredentials([]byte(`{"https://auth.x.ai::client":{"key":"access","refresh_token":"refresh"}}`))
 	if err == nil {
 		t.Fatal("旧 Map 格式不应继续被接受")
+	}
+}
+
+func TestFilterMultiAgentClientToolsStripsClientKeepsServer(t *testing.T) {
+	body := []byte(`{
+		"model":"grok-4.20-multi-agent-0309",
+		"input":"hello",
+		"tool_choice":"auto",
+		"tools":[
+			{"type":"function","name":"lookup","parameters":{"type":"object"}},
+			{"type":"custom","name":"draft"},
+			{"type":"shell"},
+			{"type":"mcp","server_label":"docs"},
+			{"type":"mcp_connector","name":"docs"},
+			{"type":"web_search"},
+			{"type":"x_search"}
+		]
+	}`)
+	normalized, _, err := normalizeResponsesRequest(body, "grok-4.20-multi-agent-0309")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(normalized, &payload); err != nil {
+		t.Fatal(err)
+	}
+	tools := payload["tools"].([]any)
+	if len(tools) != 2 {
+		t.Fatalf("tools = %#v", tools)
+	}
+	for _, raw := range tools {
+		kind := stringField(raw.(map[string]any), "type")
+		if kind != "web_search" && kind != "x_search" {
+			t.Fatalf("unexpected tool retained: %#v", raw)
+		}
+	}
+	if payload["tool_choice"] != "auto" {
+		t.Fatalf("tool_choice = %#v", payload["tool_choice"])
+	}
+}
+
+func TestFilterMultiAgentClientToolsRejectsNamedToolChoice(t *testing.T) {
+	body := []byte(`{
+		"model":"grok-4.20-multi-agent-0309",
+		"input":"hello",
+		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+		"tool_choice":{"type":"function","name":"lookup"}
+	}`)
+	_, _, err := normalizeResponsesRequest(body, "grok-4.20-multi-agent-0309")
+	if err == nil {
+		t.Fatal("expected named tool_choice failure")
+	}
+	var requestErr *responsesRequestError
+	if !errors.As(err, &requestErr) || requestErr.Code != "invalid_request" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestFilterMultiAgentClientToolsLeavesNonMultiAgentUnchanged(t *testing.T) {
+	body := []byte(`{
+		"model":"grok-4.5",
+		"input":"hello",
+		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+		"tool_choice":"auto"
+	}`)
+	normalized, _, err := normalizeResponsesRequest(body, "grok-4.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(normalized, &payload); err != nil {
+		t.Fatal(err)
+	}
+	tools := payload["tools"].([]any)
+	if len(tools) != 1 || stringField(tools[0].(map[string]any), "type") != "function" {
+		t.Fatalf("tools = %#v", tools)
+	}
+}
+
+func TestNormalizeBuildRequestFiltersMultiAgentToolsForChatPath(t *testing.T) {
+	body := []byte(`{
+		"input":"hello",
+		"tools":[
+			{"type":"function","name":"lookup","parameters":{"type":"object"}},
+			{"type":"web_search"}
+		]
+	}`)
+	normalized, err := normalizeBuildRequest(body, "grok-4.20-multi-agent-0309", conversation.OperationChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(normalized, &payload); err != nil {
+		t.Fatal(err)
+	}
+	tools := payload["tools"].([]any)
+	if len(tools) != 1 || stringField(tools[0].(map[string]any), "type") != "web_search" {
+		t.Fatalf("tools = %#v", tools)
 	}
 }

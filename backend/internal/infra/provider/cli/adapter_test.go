@@ -625,11 +625,11 @@ func TestNormalizeAccountModelCapabilitiesAddsComposerOnlyForBuildOAuth(t *testi
 	adapter := &Adapter{}
 	oauth := account.Credential{Provider: account.ProviderBuild, AuthType: account.AuthTypeOAuth}
 	got := adapter.NormalizeAccountModelCapabilities([]string{"grok-4.5"}, &account.Billing{PlanName: "free"}, oauth)
-	if len(got) != 2 || got[0] != "grok-4.5" || got[1] != modeldomain.GrokComposer25Fast {
+	if len(got) != 3 || got[0] != "grok-4.5" || got[1] != modeldomain.GrokComposer25Fast || got[2] != buildMultiAgentModel {
 		t.Fatalf("OAuth Free capabilities = %#v", got)
 	}
 	got = adapter.NormalizeAccountModelCapabilities([]string{"grok-4.5", modeldomain.GrokComposer25Fast, modeldomain.GrokComposer25Fast}, nil, oauth)
-	if len(got) != 2 || got[0] != "grok-4.5" || got[1] != modeldomain.GrokComposer25Fast {
+	if len(got) != 3 || got[0] != "grok-4.5" || got[1] != modeldomain.GrokComposer25Fast || got[2] != buildMultiAgentModel {
 		t.Fatalf("Composer capability was not deduplicated: %#v", got)
 	}
 	for _, credential := range []account.Credential{
@@ -641,6 +641,44 @@ func TestNormalizeAccountModelCapabilitiesAddsComposerOnlyForBuildOAuth(t *testi
 			t.Fatalf("Composer leaked outside Build OAuth for %#v: %#v", credential, got)
 		}
 	}
+}
+
+func TestNormalizeAccountModelCapabilitiesSeedsMultiAgentForBuildOAuth(t *testing.T) {
+	adapter := &Adapter{}
+	oauth := account.Credential{Provider: account.ProviderBuild, AuthType: account.AuthTypeOAuth}
+	got := adapter.NormalizeAccountModelCapabilities([]string{"grok-4.5"}, nil, oauth)
+	if !containsString(got, buildMultiAgentModel) {
+		t.Fatalf("multi-agent missing from sparse OAuth catalog: %#v", got)
+	}
+	got = adapter.NormalizeAccountModelCapabilities([]string{"grok-4.5", buildMultiAgentModel, buildMultiAgentModel}, nil, oauth)
+	count := 0
+	for _, model := range got {
+		if model == buildMultiAgentModel {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("multi-agent was not deduplicated: %#v", got)
+	}
+	for _, credential := range []account.Credential{
+		{Provider: account.ProviderBuild, AuthType: account.AuthTypeSSO},
+		{Provider: account.ProviderConsole, AuthType: account.AuthTypeOAuth},
+		{Provider: account.ProviderWeb, AuthType: account.AuthTypeOAuth},
+	} {
+		got = adapter.NormalizeAccountModelCapabilities([]string{"grok-4.5"}, nil, credential)
+		if containsString(got, buildMultiAgentModel) {
+			t.Fatalf("multi-agent leaked for %#v: %#v", credential, got)
+		}
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestNormalizeAccountModelCapabilitiesKeepsGrok45ForBuildGrok46(t *testing.T) {
@@ -1199,5 +1237,71 @@ func TestForwardResponsePreservesTruncatedRateLimitDiagnostic(t *testing.T) {
 	defer response.Body.Close()
 	if response.Diagnostic == nil || !response.Diagnostic.BodyTruncated || len(response.Diagnostic.Body) != provider.MaxDiagnosticBodyBytes {
 		t.Fatalf("diagnostic = %#v", response.Diagnostic)
+	}
+}
+
+func TestDoResponseRequestPreservesURLOnTransportError(t *testing.T) {
+	adapter := NewAdapter(Config{BaseURL: "https://cli-chat-proxy.grok.com/v1"}, nil)
+	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})
+	resp, reqURL, err := adapter.doResponseRequest(context.Background(), provider.ResponseResourceRequest{
+		Credential: account.Credential{ID: 1, Provider: account.ProviderBuild},
+		Method:     http.MethodPost,
+		Path:       "/responses",
+	}, "access-token", []byte(`{"input":"hello"}`), "https://cli-chat-proxy.grok.com/v1")
+	if resp != nil {
+		t.Fatalf("response = %#v", resp)
+	}
+	if err == nil || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("err = %v", err)
+	}
+	if reqURL != "https://cli-chat-proxy.grok.com/v1/responses" {
+		t.Fatalf("reqURL = %q", reqURL)
+	}
+}
+
+func TestForwardResponsePreservesURLOnGzipNormalizeFailure(t *testing.T) {
+	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := cipher.Encrypt("access-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewAdapter(Config{BaseURL: "https://cli-chat-proxy.grok.com/v1"}, cipher)
+	adapter.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		header := make(http.Header)
+		header.Set("Content-Encoding", "gzip")
+		return &http.Response{
+			StatusCode: http.StatusOK, Status: "200 OK", Header: header,
+			Body: io.NopCloser(strings.NewReader("not-gzip")), Request: request,
+		}, nil
+	})
+	response, err := adapter.ForwardResponse(context.Background(), provider.ResponseResourceRequest{
+		Credential: account.Credential{ID: 8, EncryptedAccessToken: encrypted},
+		Method:     http.MethodPost, Path: "/responses", Model: "grok-4.5",
+		Body: []byte(`{"model":"grok-4.5","input":"hello"}`),
+	})
+	if err == nil {
+		t.Fatal("expected gzip normalize error")
+	}
+	if response == nil || response.UpstreamURL != "https://cli-chat-proxy.grok.com/v1/responses" {
+		t.Fatalf("response = %#v", response)
+	}
+}
+
+func TestInvalidResponsesResponseMarksLocalValidation(t *testing.T) {
+	response := invalidResponsesResponse(&responsesRequestError{Message: "bad tools", Param: "tools", Code: "invalid_request"})
+	if response == nil || !response.LocalValidation || response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("response = %#v", response)
+	}
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "invalid_request_error") {
+		t.Fatalf("body = %s", body)
 	}
 }

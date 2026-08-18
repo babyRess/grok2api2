@@ -80,7 +80,7 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 			if attempt < maxAttempts && waitGatewayCompactionRetry(ctx, retryDelay) {
 				continue
 			}
-			return nil, err
+			return responseWithUpstreamURL(reqURL), err
 		}
 
 		var recoveredPrimaryFailure *provider.DiagnosticResponse
@@ -88,7 +88,7 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 			primaryBody, primaryTruncated, readErr := provider.ReadDiagnosticBody(resp.Body)
 			_ = resp.Body.Close()
 			if readErr != nil {
-				return nil, readErr
+				return responseWithUpstreamURL(reqURL), readErr
 			}
 			primaryResp := cloneBufferedResponse(resp, primaryBody, primaryTruncated)
 			if shouldSkipXAIFallback(primaryBody) {
@@ -120,13 +120,13 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 			if attempt < maxAttempts && waitGatewayCompactionRetry(ctx, retryDelay) {
 				continue
 			}
-			return nil, err
+			return responseWithUpstreamURL(reqURL), err
 		}
 		modelCatalogChanged := a.modelCatalogChanged(request.Credential.ID, resp.Header.Get("x-models-etag"))
 		if !isHTTPSuccess(resp.StatusCode) {
 			result, transient, err := gatewayCompactionHTTPFailure(resp, reqURL, modelCatalogChanged, warnings)
 			if err != nil {
-				return nil, err
+				return responseWithUpstreamURL(reqURL), err
 			}
 			if transient && attempt < maxAttempts && waitGatewayCompactionRetry(ctx, retryDelay) {
 				continue
@@ -142,7 +142,7 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 			if attempt < maxAttempts && waitGatewayCompactionRetry(ctx, retryDelay) {
 				continue
 			}
-			return nil, readErr
+			return responseWithUpstreamURL(reqURL), readErr
 		}
 		if len(data) > maxCompatibleResponseBytes {
 			return gatewayCompactionFailureProviderResponse(resp.Header, reqURL, modelCatalogChanged, warnings, "上游 compaction 响应超过 128 MiB"), nil

@@ -27,6 +27,27 @@ func TestPrepareBuildPromptCacheRouteToolFree(t *testing.T) {
 	}
 }
 
+func TestPrepareBuildPromptCacheRouteSkipsInjectionForMultiAgent(t *testing.T) {
+	source := `{"model":"grok-4.20-multi-agent-0309","input":"hello"}`
+	body, route, err := prepareBuildPromptCacheRoute([]byte(source), "responses", "grok-4.20-multi-agent-0309", "cache-key", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != source {
+		t.Fatalf("body changed: %s", body)
+	}
+	if route.filterXSearch || len(route.injectedToolTypes) != 0 {
+		t.Fatalf("route = %#v", route)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := payload["tools"]; exists {
+		t.Fatalf("tools injected: %#v", payload["tools"])
+	}
+}
+
 func TestPrepareBuildPromptCacheRouteComplementsToolBearingRequest(t *testing.T) {
 	body, route, err := prepareBuildPromptCacheRoute([]byte(`{
 		"model":"grok-4.5","input":"hello","tool_choice":"auto",

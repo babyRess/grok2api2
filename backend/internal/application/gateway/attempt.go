@@ -71,6 +71,10 @@ func (r *failureAttemptRecorder) captureCredentialFailure(credential accountdoma
 
 func (r *failureAttemptRecorder) captureResponse(credential accountdomain.Credential, startedAt time.Time, response *provider.Response, requestErr error) error {
 	if requestErr != nil {
+		upstreamURL := errorUpstreamURL(requestErr)
+		if upstreamURL == "" && response != nil {
+			upstreamURL = response.UpstreamURL
+		}
 		r.append(audit.Attempt{
 			Source:         audit.AttemptSourceTransport,
 			Stage:          transportStage(requestErr),
@@ -78,7 +82,7 @@ func (r *failureAttemptRecorder) captureResponse(credential accountdomain.Creden
 			AccountName:    credential.Name,
 			Method:         r.method,
 			RequestPath:    r.path,
-			UpstreamURL:    sanitizeUpstreamURL(errorUpstreamURL(requestErr)),
+			UpstreamURL:    sanitizeUpstreamURL(upstreamURL),
 			StartedAt:      startedAt.UTC(),
 			DurationMS:     time.Since(startedAt).Milliseconds(),
 			TransportError: sanitizeDiagnosticText(requestErr.Error(), diagnosticTextLimit),
@@ -128,9 +132,13 @@ func (r *failureAttemptRecorder) captureResponse(credential accountdomain.Creden
 			return err
 		}
 	}
+	stage := "upstream_response"
+	if response.LocalValidation {
+		stage = "local_validation"
+	}
 	r.append(audit.Attempt{
 		Source:                audit.AttemptSourceUpstreamHTTP,
-		Stage:                 "upstream_response",
+		Stage:                 stage,
 		AccountID:             auditAccountID(credential.ID),
 		AccountName:           credential.Name,
 		Method:                r.method,

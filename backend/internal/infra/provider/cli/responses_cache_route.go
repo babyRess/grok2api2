@@ -19,6 +19,10 @@ func prepareBuildPromptCacheRoute(body []byte, operation, model, promptCacheKey 
 		injectedToolTypes:   make(map[string]struct{}),
 		clientDeclaredTools: make(map[string]struct{}),
 	}
+	// Multi-agent rejects cache-route tool injection; leave client tools unchanged.
+	if isBuildMultiAgentModel(model) {
+		return body, route, nil
+	}
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, route, fmt.Errorf("解析 Build prompt cache 请求: %w", err)

@@ -111,6 +111,40 @@ func TestFailureAttemptRecorderClassifiesTransportErrorChain(t *testing.T) {
 	}
 }
 
+func TestFailureAttemptRecorderUsesResponseUpstreamURLOnTransportError(t *testing.T) {
+	requestErr := errors.New("dial tcp: connection refused")
+	recorder := newFailureAttemptRecorder(http.MethodPost, "/responses")
+	response := &provider.Response{UpstreamURL: "https://user:password@api.example.test/v1/responses?token=secret#frag"}
+	if err := recorder.captureResponse(account.Credential{ID: 4, Name: "primary"}, time.Now(), response, requestErr); !errors.Is(err, requestErr) {
+		t.Fatalf("capture error = %v", err)
+	}
+	stored := recorder.snapshot()
+	if len(stored) != 1 || stored[0].Source != audit.AttemptSourceTransport || stored[0].UpstreamURL != "https://api.example.test/v1/responses" {
+		t.Fatalf("attempt = %#v", stored)
+	}
+}
+
+func TestFailureAttemptRecorderMarksLocalValidationStage(t *testing.T) {
+	recorder := newFailureAttemptRecorder(http.MethodPost, "/responses")
+	response := &provider.Response{
+		StatusCode:      http.StatusBadRequest,
+		Status:          "400 Bad Request",
+		Header:          http.Header{"Content-Type": {"application/json"}},
+		Body:            io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","message":"bad request"}}`)),
+		LocalValidation: true,
+	}
+	if err := recorder.captureResponse(account.Credential{ID: 5, Name: "primary"}, time.Now(), response, nil); err != nil {
+		t.Fatal(err)
+	}
+	stored := recorder.snapshot()
+	if len(stored) != 1 || stored[0].Stage != "local_validation" || stored[0].UpstreamURL != "" {
+		t.Fatalf("attempt = %#v", stored)
+	}
+	if stored[0].UpstreamStatusCode == nil || *stored[0].UpstreamStatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %#v", stored[0])
+	}
+}
+
 func TestFailureAttemptRecorderBoundsTotalBodyAndErrorChain(t *testing.T) {
 	recorder := newFailureAttemptRecorder(http.MethodPost, "/responses")
 	for index := 0; index < 5; index++ {

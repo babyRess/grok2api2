@@ -49,6 +49,9 @@ func normalizeResponsesRequest(body []byte, model string) ([]byte, *responsesToo
 	if err != nil {
 		return nil, nil, err
 	}
+	if _, err := filterMultiAgentClientTools(payload, model); err != nil {
+		return nil, nil, err
+	}
 	normalized, err := json.Marshal(payload)
 	if err != nil {
 		return nil, nil, err
@@ -82,6 +85,11 @@ func normalizeBuildRequestPayload(payload map[string]json.RawMessage, model, ope
 		delete(payload, "client_metadata")
 		changed = true
 	}
+	multiAgentChanged, err := filterMultiAgentClientTools(payload, model)
+	if err != nil {
+		return false, err
+	}
+	changed = changed || multiAgentChanged
 	if normalizeBuildReasoningEffortPayload(payload, model) {
 		changed = true
 	}
@@ -115,6 +123,9 @@ func normalizeBuildRequestPayload(payload map[string]json.RawMessage, model, ope
 
 // applyBuildResponseDefaults mirrors the official Grok Build client boundary.
 // Explicit store=true remains a caller choice; only an absent/null value is made ZDR-safe.
+// When tools are present and parallel_tool_calls is omitted, default true so agent
+// clients that omit the field (TUI / Codex / Claude-style) get parallel tool rounds.
+// Explicit true/false and client tool_search forced-serial are left unchanged.
 func applyBuildResponseDefaults(payload map[string]json.RawMessage) (bool, error) {
 	changed := false
 	if raw, exists := payload["store"]; !exists || isEmptyJSON(raw) {
@@ -128,13 +139,46 @@ func applyBuildResponseDefaults(payload map[string]json.RawMessage) (bool, error
 			return false, fmt.Errorf("解析 Build include: %w", err)
 		}
 	}
+	hasEncrypted := false
 	for _, value := range includes {
 		if value == "reasoning.encrypted_content" {
-			return changed, nil
+			hasEncrypted = true
+			break
 		}
 	}
-	includes = append(includes, "reasoning.encrypted_content")
-	payload["include"] = mustJSON(includes)
+	if !hasEncrypted {
+		includes = append(includes, "reasoning.encrypted_content")
+		payload["include"] = mustJSON(includes)
+		changed = true
+	}
+
+	parallelChanged, err := defaultParallelToolCallsWhenToolsPresent(payload)
+	if err != nil {
+		return false, err
+	}
+	return changed || parallelChanged, nil
+}
+
+// defaultParallelToolCallsWhenToolsPresent enables parallel tool calls for Build
+// requests that declare tools but omit the parallel_tool_calls field. Explicit
+// client values (including tool_search forced false) are preserved.
+func defaultParallelToolCallsWhenToolsPresent(payload map[string]json.RawMessage) (bool, error) {
+	rawTools, hasTools := payload["tools"]
+	if !hasTools || isEmptyJSON(rawTools) {
+		return false, nil
+	}
+	var tools []json.RawMessage
+	if err := json.Unmarshal(rawTools, &tools); err != nil {
+		return false, fmt.Errorf("解析 Build tools: %w", err)
+	}
+	if len(tools) == 0 {
+		return false, nil
+	}
+	rawParallel, exists := payload["parallel_tool_calls"]
+	if exists && !isEmptyJSON(rawParallel) {
+		return false, nil
+	}
+	payload["parallel_tool_calls"] = mustJSON(true)
 	return true, nil
 }
 
@@ -265,4 +309,137 @@ func isEmptyJSON(raw json.RawMessage) bool {
 func mustJSON(value any) json.RawMessage {
 	encoded, _ := json.Marshal(value)
 	return encoded
+}
+
+// isBuildMultiAgentModel reports whether model belongs to the grok-4.20-multi-agent family.
+func isBuildMultiAgentModel(model string) bool {
+	slug := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.Index(slug, "/"); i >= 0 {
+		slug = strings.TrimSpace(slug[i+1:])
+	}
+	return strings.HasPrefix(slug, "grok-4.20-multi-agent")
+}
+
+// filterMultiAgentClientTools strips client-side tools multi-agent cannot accept and
+// rejects tool_choice that still requires a stripped client tool.
+func filterMultiAgentClientTools(payload map[string]json.RawMessage, model string) (bool, error) {
+	if !isBuildMultiAgentModel(model) {
+		return false, nil
+	}
+	rawTools, hasTools := payload["tools"]
+	if !hasTools || isEmptyJSON(rawTools) {
+		return false, rejectMultiAgentClientToolChoice(payload["tool_choice"], nil)
+	}
+	var tools []json.RawMessage
+	if err := json.Unmarshal(rawTools, &tools); err != nil {
+		return false, &responsesRequestError{Message: "tools 必须是数组", Param: "tools", Code: "invalid_parameter"}
+	}
+	kept := make([]json.RawMessage, 0, len(tools))
+	strippedNames := make(map[string]struct{})
+	changed := false
+	for _, rawTool := range tools {
+		kind, name := multiAgentToolIdentity(rawTool)
+		if isMultiAgentClientToolType(kind) {
+			changed = true
+			if name != "" {
+				strippedNames[name] = struct{}{}
+			}
+			continue
+		}
+		kept = append(kept, rawTool)
+	}
+	if changed {
+		if len(kept) == 0 {
+			delete(payload, "tools")
+		} else {
+			payload["tools"] = mustJSON(kept)
+		}
+	}
+	if err := rejectMultiAgentClientToolChoice(payload["tool_choice"], strippedNames); err != nil {
+		return false, err
+	}
+	return changed, nil
+}
+
+func multiAgentToolIdentity(raw json.RawMessage) (kind, name string) {
+	var tool struct {
+		Type     string `json:"type"`
+		Name     string `json:"name"`
+		Function *struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if json.Unmarshal(raw, &tool) != nil {
+		return "", ""
+	}
+	kind = strings.ToLower(strings.TrimSpace(tool.Type))
+	name = strings.TrimSpace(tool.Name)
+	if name == "" && tool.Function != nil {
+		name = strings.TrimSpace(tool.Function.Name)
+	}
+	return kind, name
+}
+
+func isMultiAgentClientToolType(kind string) bool {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	switch kind {
+	case "function", "custom", "shell", "local_shell", "mcp":
+		return true
+	default:
+		return strings.HasPrefix(kind, "mcp_")
+	}
+}
+
+func rejectMultiAgentClientToolChoice(raw json.RawMessage, strippedNames map[string]struct{}) error {
+	if isEmptyJSON(raw) {
+		return nil
+	}
+	var choice any
+	if err := json.Unmarshal(raw, &choice); err != nil {
+		return nil
+	}
+	switch value := choice.(type) {
+	case string:
+		return nil
+	case map[string]any:
+		kind := strings.ToLower(strings.TrimSpace(stringMapField(value, "type")))
+		name := strings.TrimSpace(stringMapField(value, "name"))
+		if nested, ok := value["function"].(map[string]any); ok {
+			if nestedName := strings.TrimSpace(stringMapField(nested, "name")); nestedName != "" {
+				name = nestedName
+			}
+			if nestedType := strings.ToLower(strings.TrimSpace(stringMapField(nested, "type"))); nestedType != "" && kind == "" {
+				kind = nestedType
+			}
+		}
+		if kind == "" {
+			return nil
+		}
+		if isMultiAgentClientToolType(kind) {
+			return &responsesRequestError{
+				Message: "multi-agent 模型不支持客户端 tool_choice",
+				Param:   "tool_choice",
+				Code:    "invalid_request",
+			}
+		}
+		if name != "" && strippedNames != nil {
+			if _, stripped := strippedNames[name]; stripped {
+				return &responsesRequestError{
+					Message: "multi-agent 模型不支持客户端 tool_choice",
+					Param:   "tool_choice",
+					Code:    "invalid_request",
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func stringMapField(value map[string]any, key string) string {
+	raw, ok := value[key]
+	if !ok || raw == nil {
+		return ""
+	}
+	text, _ := raw.(string)
+	return text
 }

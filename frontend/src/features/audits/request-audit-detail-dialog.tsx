@@ -165,7 +165,7 @@ function AttemptOverview({ attempt }: { attempt: AuditAttemptDTO }) {
       <OverviewField label={t("audits.requestMethod")} value={attempt.method || "-"} />
       <OverviewField label={t("audits.requestPath")} value={attempt.requestPath || "-"} />
       <OverviewField label={t("audits.upstreamStatus")} value={attempt.upstreamStatus || (attempt.upstreamStatusCode ? String(attempt.upstreamStatusCode) : "-")} />
-      <OverviewField className="sm:col-span-2" label={t("audits.upstreamUrl")} value={attempt.upstreamUrl || t("audits.upstreamUrlUnavailable")} copy={Boolean(attempt.upstreamUrl)} />
+      <OverviewField className="sm:col-span-2" label={t("audits.upstreamUrl")} value={attempt.upstreamUrl || (attempt.stage === "local_validation" ? t("audits.upstreamUrlNotApplicable") : t("audits.upstreamUrlUnavailable"))} copy={Boolean(attempt.upstreamUrl)} />
       {attempt.transportError ? <OverviewField className="sm:col-span-2" label={attempt.source === "gateway_transport" ? t("audits.transportError") : t("audits.attemptError")} value={attempt.transportError} copy /> : null}
     </div>
   );

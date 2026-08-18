@@ -47,6 +47,7 @@ const (
 	buildControlTimeout     = 30 * time.Second
 	buildGrok45Model        = "grok-4.5"
 	buildGrok46Model        = "grok-4.6"
+	buildMultiAgentModel    = "grok-4.20-multi-agent-0309"
 )
 
 // Adapter implements the Grok Build CLI Responses, model, Billing, and OAuth protocols.
@@ -307,10 +308,11 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	body, replayKey := a.applyReasoningReplay(ctx, request, replayBaseBody, base)
 	resp, reqURL, err := a.doResponseRequest(ctx, request, accessToken, body, base)
 	if err != nil {
-		return nil, err
+		return responseWithUpstreamURL(reqURL), err
 	}
 	if err := normalizeGzipResponse(resp); err != nil {
-		return nil, err
+		_ = resp.Body.Close()
+		return responseWithUpstreamURL(reqURL), err
 	}
 	resp, reqURL, reasoningRecovery := a.recoverReasoningDecodeFailure(ctx, request, accessToken, body, base, replayKey, resp, reqURL)
 	var recoveredPrimaryFailure *provider.DiagnosticResponse
@@ -320,7 +322,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		primaryBody, primaryTruncated, readErr := provider.ReadDiagnosticBody(resp.Body)
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return nil, readErr
+			return responseWithUpstreamURL(reqURL), readErr
 		}
 		primaryResp := cloneBufferedResponse(resp, primaryBody, primaryTruncated)
 		if shouldSkipXAIFallback(primaryBody) {
@@ -332,7 +334,10 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 				fallbackCtx := infraegress.WithPhysicalCallStage(ctx, "plane_fallback")
 				fallbackResp, fallbackURL, fallbackErr := a.doResponseRequest(fallbackCtx, request, accessToken, fallbackBody, fallbackBase)
 				if fallbackErr == nil {
-					fallbackErr = normalizeGzipResponse(fallbackResp)
+					if gzipErr := normalizeGzipResponse(fallbackResp); gzipErr != nil {
+						_ = fallbackResp.Body.Close()
+						fallbackErr = gzipErr
+					}
 				}
 				fallbackRecovery := reasoningRecoveryOutcome{}
 				if fallbackErr == nil {
@@ -361,7 +366,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		body, truncated, readErr := provider.ReadDiagnosticBody(resp.Body)
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return nil, readErr
+			return responseWithUpstreamURL(reqURL), readErr
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		resp.ContentLength = int64(len(body))
@@ -386,7 +391,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 	// only after capture wrapping has completed.
 	if isHTTPSuccess(resp.StatusCode) {
 		if err := filterBuildPromptCacheResponse(resp, request.Streaming, cacheRoute); err != nil {
-			return nil, err
+			return responseWithUpstreamURL(reqURL), err
 		}
 	}
 	responsesOperation := request.Operation == "" || request.Operation == conversation.OperationResponses || request.Operation == conversation.OperationCompaction
@@ -405,14 +410,14 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCompatibleResponseBytes+1))
 			_ = resp.Body.Close()
 			if readErr != nil {
-				return nil, readErr
+				return responseWithUpstreamURL(reqURL), readErr
 			}
 			if len(data) > maxCompatibleResponseBytes {
-				return nil, fmt.Errorf("上游兼容 Responses 响应超过 128 MiB")
+				return responseWithUpstreamURL(reqURL), fmt.Errorf("上游兼容 Responses 响应超过 128 MiB")
 			}
 			converted, convertErr := toolCompatibility.normalizeResponseJSON(data)
 			if convertErr != nil {
-				return nil, convertErr
+				return responseWithUpstreamURL(reqURL), convertErr
 			}
 			resp.Body = io.NopCloser(bytes.NewReader(converted))
 			resp.Header.Set("Content-Length", strconv.Itoa(len(converted)))
@@ -435,10 +440,10 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			}
 			_ = resp.Body.Close()
 			if readErr != nil {
-				return nil, readErr
+				return responseWithUpstreamURL(reqURL), readErr
 			}
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 && len(data) > 64<<20 {
-				return nil, fmt.Errorf("上游对话响应超过 64 MiB")
+				return responseWithUpstreamURL(reqURL), fmt.Errorf("上游对话响应超过 64 MiB")
 			}
 			var diagnostic *provider.DiagnosticResponse
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -447,7 +452,7 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 			converted, convertErr := conversation.ConvertResponseJSONWithOptions(data, request.Operation, conversationOptions)
 			if convertErr != nil {
 				if diagnostic == nil {
-					return nil, convertErr
+					return responseWithUpstreamURL(reqURL), convertErr
 				}
 				return &provider.Response{StatusCode: resp.StatusCode, Status: resp.Status, Header: diagnostic.Header.Clone(), Body: io.NopCloser(bytes.NewReader(data)), UpstreamURL: reqURL, Diagnostic: diagnostic, RecoveredPrimaryFailure: recoveredPrimaryFailure, RateLimit: rateLimit, ModelCatalogChanged: modelCatalogChanged}, nil
 			}
@@ -523,8 +528,9 @@ func (a *Adapter) doResponseRequest(ctx context.Context, request provider.Respon
 	if err != nil {
 		return nil, "", err
 	}
+	reqURL := req.URL.String()
 	if err := a.applyHeaders(req, request.Credential, accessToken, request.Model, request.PromptCacheKey, true); err != nil {
-		return nil, "", err
+		return nil, reqURL, err
 	}
 	applyGrokTurnIndexHeader(req, request.GrokTurnIndex)
 	if len(body) > 0 {
@@ -541,9 +547,9 @@ func (a *Adapter) doResponseRequest(ctx context.Context, request provider.Respon
 	}
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, reqURL, err
 	}
-	return resp, req.URL.String(), nil
+	return resp, reqURL, nil
 }
 
 // applyGrokTurnIndexHeader forwards a real client turn only when the request has a stable Grok session.
@@ -593,8 +599,9 @@ func invalidResponsesResponse(err error) *provider.Response {
 	data, _ := json.Marshal(map[string]any{"error": errorBody})
 	return &provider.Response{
 		StatusCode: http.StatusBadRequest, Status: "400 Bad Request",
-		Header: http.Header{"Content-Type": []string{"application/json"}, "Content-Length": []string{strconv.Itoa(len(data))}},
-		Body:   io.NopCloser(bytes.NewReader(data)),
+		Header:          http.Header{"Content-Type": []string{"application/json"}, "Content-Length": []string{strconv.Itoa(len(data))}},
+		Body:            io.NopCloser(bytes.NewReader(data)),
+		LocalValidation: true,
 	}
 }
 
@@ -606,9 +613,17 @@ func invalidConversationResponse(operation string, err error) *provider.Response
 	data, _ := json.Marshal(payload)
 	return &provider.Response{
 		StatusCode: http.StatusBadRequest, Status: "400 Bad Request",
-		Header: http.Header{"Content-Type": []string{"application/json"}, "Content-Length": []string{strconv.Itoa(len(data))}},
-		Body:   io.NopCloser(bytes.NewReader(data)),
+		Header:          http.Header{"Content-Type": []string{"application/json"}, "Content-Length": []string{strconv.Itoa(len(data))}},
+		Body:            io.NopCloser(bytes.NewReader(data)),
+		LocalValidation: true,
 	}
+}
+
+func responseWithUpstreamURL(reqURL string) *provider.Response {
+	if strings.TrimSpace(reqURL) == "" {
+		return nil
+	}
+	return &provider.Response{UpstreamURL: reqURL}
 }
 
 func (a *Adapter) ListModels(ctx context.Context, credential account.Credential) ([]string, error) {
@@ -633,15 +648,15 @@ func (a *Adapter) ListModels(ctx context.Context, credential account.Credential)
 
 // NormalizeAccountModelCapabilities normalizes capabilities that the OAuth
 // session contract exposes independently of the account's sparse /models list.
-// Composer is available to Build OAuth sessions independently of the sparse
-// live catalog. Grok 4.6 sessions retain the still-supported Grok 4.5 route for
-// backwards compatibility. Super always includes video 1.5; Free and Unknown
-// remove video 1.5 exactly. BuildAPIFallback is ignored.
+// Composer and multi-agent are available to Build OAuth sessions independently
+// of the sparse live catalog. Grok 4.6 sessions retain the still-supported
+// Grok 4.5 route for backwards compatibility. Super always includes video 1.5;
+// Free and Unknown remove video 1.5 exactly. BuildAPIFallback is ignored.
 func (a *Adapter) NormalizeAccountModelCapabilities(models []string, billing *account.Billing, credential account.Credential) []string {
 	super := account.IsBuildSuper(credential, billing)
-	composer := credential.Provider == account.ProviderBuild && credential.AuthType == account.AuthTypeOAuth
-	result := make([]string, 0, len(models)+2)
-	seen := make(map[string]struct{}, len(models)+2)
+	oauthSeed := credential.Provider == account.ProviderBuild && credential.AuthType == account.AuthTypeOAuth
+	result := make([]string, 0, len(models)+3)
+	seen := make(map[string]struct{}, len(models)+3)
 	hasVideo15 := false
 	hasGrok46 := false
 	for _, model := range models {
@@ -673,9 +688,12 @@ func (a *Adapter) NormalizeAccountModelCapabilities(models []string, billing *ac
 	if super && !hasVideo15 {
 		result = append(result, buildVideoModel)
 	}
-	if composer {
+	if oauthSeed {
 		if _, exists := seen[modeldomain.GrokComposer25Fast]; !exists {
 			result = append(result, modeldomain.GrokComposer25Fast)
+		}
+		if _, exists := seen[buildMultiAgentModel]; !exists {
+			result = append(result, buildMultiAgentModel)
 		}
 	}
 	return result
